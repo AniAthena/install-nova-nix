@@ -35,6 +35,9 @@ $ shellcheck --shell=sh install.sh
 ```
 
 - Keep each pull request to one change.
+- Comments say what the code does and why, in plain words. They do not
+  cite another project's source, its files, functions or versions; where
+  matching another project is the only reason for odd behavior, say so.
 - `install.ps1` must pass PSScriptAnalyzer with the settings of the Lint job
   in [test.yml](.github/workflows/test.yml), which check it against Windows
   PowerShell 5.1 and PowerShell 7.
