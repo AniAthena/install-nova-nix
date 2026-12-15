@@ -188,14 +188,17 @@ The archive unpacks to a single directory holding `bin/`, `share/`, on Linux
 `libexec/`, and nova-nix's LICENSE, NOTICE and README.md. Only `bin/` goes on
 `PATH`. On Windows the installer adds `uninstall.ps1` to that directory.
 
-- `bin/`: the `nova-nix` executable. The Windows build needs only the Windows
-  system DLLs. The Linux build loads glibc 2.38 or newer, libm, zlib and GMP
-  dynamically, and the macOS build, which needs macOS 26 or newer, loads only
-  libraries macOS ships, from `/usr/lib` and `/System/Library/Frameworks`.
-  This repository's tests run the executable on each of the hosted runners above.
+- `bin/`: the `nova-nix` executable and, on Linux and macOS, `nova-nix-sandbox`,
+  the sandbox's helper, which nova-nix finds beside itself. The Windows build
+  needs only the Windows system DLLs. The Linux build loads glibc 2.38 or newer,
+  zlib and GMP dynamically, and the macOS build, which needs macOS 26 or newer,
+  loads only libraries macOS ships, from `/usr/lib` and
+  `/System/Library/Frameworks`. This repository's tests run the executable on
+  each of the hosted runners above.
 - `share/`: the bundled `<nix/*>` search path, resolved relative to the
   executable, which is what lets an installed nova-nix build rather than only
-  evaluate.
+  evaluate, and `nova-nix/develop/get-env.sh`, the script `nova-nix develop` and
+  `print-dev-env` run to capture a derivation's build environment.
 - `libexec/`, on Linux: the shell a sandboxed build runs as `/bin/sh`.
 
 ## Checksums

@@ -16,23 +16,10 @@ nova-nix is on `PATH` in the steps after the action.
 ## Runners
 
 The action installs on four combinations of operating system and
-architecture, from three release archives:
-
-| Runner | Architecture | Hosted runner | Archive |
-| --- | --- | --- | --- |
-| Linux | x64 | `ubuntu-latest` | `nova-nix-linux-x64.tar.gz` |
-| macOS | arm64 | `macos-latest` | `nova-nix-macos-arm64.tar.gz` |
-| Windows | x64 | `windows-latest` | `nova-nix-windows-x64.zip` |
-| Windows | arm64 | `windows-11-arm` | `nova-nix-windows-x64.zip` |
-
-Windows on Arm installs the x64 archive, which Windows 11 runs under
-emulation. On any other combination, such as Linux on Arm or macOS on Intel,
-the step fails with an error that names the platform, before it downloads
-anything.
-
-Each build runs only where its libraries are. The Linux build needs glibc
-2.38 or newer, zlib and GMP. The macOS build needs macOS 26
-or newer. The Windows build needs only the Windows system DLLs.
+architecture, from three release archives. The README's
+[Platform support](../../README.md#platform-support) lists each with its hosted
+runner, and what each build needs to run is in
+[What it installs](../../README.md#what-it-installs).
 
 The action's download steps use `bash`, `curl`, `awk`, `sha256sum` or
 `shasum`, and `tar` (`7z` on Windows). On Linux and macOS the store setup uses
