@@ -323,6 +323,15 @@ namespace NovaNix
         private const int MaxComputerName = 15;
         private const int MaxSidSize = 68;
         private const string LongPathPrefix = @"\\?\";
+        private const uint GetReparsePoint = 0x000900A8;
+        private const uint MountPointTag = 0xA0000003;
+        private const int MaximumReparseDataSize = 16384;
+        private const int MountPointNameStart = 16;
+        private const string ObjectManagerPrefix = @"\??\";
+        private const string VolumeNamePrefix = "Volume{";
+        private const string VolumeRootSuffix = @"}\";
+        private const int FindExInfoBasic = 1;
+        private const int FindExSearchNameMatch = 0;
 
         [StructLayout(LayoutKind.Sequential)]
         private struct FileTime
@@ -352,11 +361,40 @@ namespace NovaNix
         [DllImport("kernel32.dll", SetLastError = true)]
         private static extern bool GetFileInformationByHandle(SafeFileHandle handle, out FileInformation information);
 
+        [StructLayout(LayoutKind.Sequential, CharSet = CharSet.Unicode)]
+        private struct FindData
+        {
+            public uint Attributes;
+            public FileTime Created;
+            public FileTime Accessed;
+            public FileTime Written;
+            public uint SizeHigh;
+            public uint SizeLow;
+            public uint ReparseTag;
+            public uint Reserved;
+            [MarshalAs(UnmanagedType.ByValTStr, SizeConst = 260)]
+            public string Name;
+            [MarshalAs(UnmanagedType.ByValTStr, SizeConst = 14)]
+            public string ShortName;
+        }
+
+        [DllImport("kernel32.dll", CharSet = CharSet.Unicode, SetLastError = true)]
+        private static extern IntPtr FindFirstFileExW(string name, int level, out FindData data, int search, IntPtr filter, uint flags);
+
+        [DllImport("kernel32.dll", SetLastError = true)]
+        private static extern bool FindClose(IntPtr find);
+
+        [DllImport("kernel32.dll", SetLastError = true)]
+        private static extern bool DeviceIoControl(SafeFileHandle handle, uint code, IntPtr input, uint inputSize, byte[] output, uint outputSize, out uint returned, IntPtr overlapped);
+
         [DllImport("advapi32.dll")]
         private static extern uint GetSecurityInfo(SafeFileHandle handle, int type, uint information, IntPtr owner, IntPtr group, IntPtr dacl, IntPtr sacl, out IntPtr descriptor);
 
         [DllImport("advapi32.dll")]
         private static extern uint SetSecurityInfo(SafeFileHandle handle, int type, uint information, IntPtr owner, IntPtr group, IntPtr dacl, IntPtr sacl);
+
+        [DllImport("advapi32.dll", SetLastError = true)]
+        private static extern bool SetKernelObjectSecurity(SafeFileHandle handle, uint information, byte[] descriptor);
 
         [StructLayout(LayoutKind.Sequential)]
         private struct BasicInformation
@@ -419,6 +457,77 @@ namespace NovaNix
             return information.Attributes;
         }
 
+        // The root of the volume mounted in the directory the handle is open
+        // to, as a path names it (\\?\Volume{GUID}\), or null where the entry
+        // is no volume's mount point: no directory, a directory of its own, a
+        // junction or a symbolic link. A volume's mount point and a junction
+        // carry the same reparse tag, and where they lead tells them apart:
+        // the mount manager names a volume by its GUID, and the separator
+        // after the name makes it the volume's root directory, where a
+        // junction names a directory's path.
+        private static string MountedVolumeOf(SafeFileHandle handle, string path, uint attributes)
+        {
+            if ((attributes & DirectoryAttribute) == 0 || (attributes & ReparsePointAttribute) == 0)
+            {
+                return null;
+            }
+            byte[] data = new byte[MaximumReparseDataSize];
+            uint returned;
+            if (!DeviceIoControl(handle, GetReparsePoint, IntPtr.Zero, 0, data, (uint)data.Length, out returned, IntPtr.Zero))
+            {
+                throw new InvalidOperationException("what " + path + " leads to cannot be read (Windows error " + Marshal.GetLastWin32Error() + ")");
+            }
+            if (returned < MountPointNameStart || BitConverter.ToUInt32(data, 0) != MountPointTag)
+            {
+                return null;
+            }
+            int offset = MountPointNameStart + BitConverter.ToUInt16(data, 8);
+            int length = BitConverter.ToUInt16(data, 10);
+            if (offset + length > returned)
+            {
+                return null;
+            }
+            string target = System.Text.Encoding.Unicode.GetString(data, offset, length);
+            if (!target.StartsWith(ObjectManagerPrefix + VolumeNamePrefix, StringComparison.Ordinal) || !target.EndsWith(VolumeRootSuffix, StringComparison.Ordinal))
+            {
+                return null;
+            }
+            int start = ObjectManagerPrefix.Length + VolumeNamePrefix.Length;
+            string guid = target.Substring(start, target.Length - start - VolumeRootSuffix.Length);
+            Guid parsed;
+            if (!Guid.TryParseExact(guid, "D", out parsed))
+            {
+                return null;
+            }
+            return LongPathPrefix + VolumeNamePrefix + guid + VolumeRootSuffix;
+        }
+
+        // The root of the volume mounted in the directory at path, or null
+        // where it is no volume's mount point.
+        public static string MountedVolume(string path)
+        {
+            using (SafeFileHandle handle = OpenOrThrow(path, ReadAttributes, path + " cannot be opened"))
+            {
+                return MountedVolumeOf(handle, path, AttributesOf(handle, path));
+            }
+        }
+
+        // The attributes of the entry at path as the directory that holds it
+        // lists it, read from that directory's listing without opening the
+        // entry, which a folder closed to every account but SYSTEM refuses.
+        public static uint ListedAttributes(string path)
+        {
+            string name = path.StartsWith(LongPathPrefix, StringComparison.Ordinal) ? path : LongPathPrefix + path;
+            FindData data;
+            IntPtr find = FindFirstFileExW(name, FindExInfoBasic, out data, FindExSearchNameMatch, IntPtr.Zero, 0);
+            if (find == new IntPtr(-1))
+            {
+                throw new InvalidOperationException(path + " cannot be found in its directory's listing (Windows error " + Marshal.GetLastWin32Error() + ")");
+            }
+            FindClose(find);
+            return data.Attributes;
+        }
+
         // Whether there is an entry at path, a link that leads nowhere included.
         public static bool Exists(string path)
         {
@@ -446,13 +555,15 @@ namespace NovaNix
             }
         }
 
-        // The owner and DACL of the entry at path itself, in binary form, and
-        // its attributes, read through one handle.
-        public static byte[] Read(string path, out uint attributes)
+        // The owner and DACL of the entry at path itself, in binary form, its
+        // attributes, and the root of the volume mounted there where it is a
+        // volume's mount point, read through one handle.
+        public static byte[] Read(string path, out uint attributes, out string volume)
         {
             using (SafeFileHandle handle = OpenOrThrow(path, ReadAttributes | ReadControl, path + " cannot be opened, so whose it is cannot be told; leaving the store in place"))
             {
                 attributes = AttributesOf(handle, path);
+                volume = MountedVolumeOf(handle, path, attributes);
                 IntPtr descriptor;
                 uint error = GetSecurityInfo(handle, FileObject, OwnerInformation | DaclInformation, IntPtr.Zero, IntPtr.Zero, IntPtr.Zero, IntPtr.Zero, out descriptor);
                 if (error != 0)
@@ -507,6 +618,43 @@ namespace NovaNix
                 {
                     throw new InvalidOperationException(path + " could not be removed (Windows error " + Marshal.GetLastWin32Error() + ")");
                 }
+            }
+        }
+
+        // Writes the DACL of descriptor, protected, to the root of the volume
+        // and then to the folder at path, through a handle to each, where the
+        // folder is the volume's mount point. The call that writes each
+        // changes it alone: the one ProtectDirectory makes also passes the
+        // DACL's inheritable entries on to what a directory holds, and a
+        // volume's root holds System Volume Information, which Windows keeps
+        // closed to every account but SYSTEM, while what the store makes in
+        // it takes a DACL of its own.
+        public static void ProtectMountedVolume(string path, string volume, byte[] descriptor)
+        {
+            using (SafeFileHandle folder = OpenOrThrow(path, ReadAttributes | ReadControl | WriteDac, "the permissions of " + path + " could not be written: it cannot be opened to write them"))
+            {
+                if (MountedVolumeOf(folder, path, AttributesOf(folder, path)) != volume)
+                {
+                    throw new InvalidOperationException(path + " is no longer where " + volume + " is mounted; run this again");
+                }
+                using (SafeFileHandle root = OpenOrThrow(volume, ReadAttributes | ReadControl | WriteDac, "the permissions of the root of the volume mounted at " + path + " could not be written: it cannot be opened to write them"))
+                {
+                    uint attributes = AttributesOf(root, volume);
+                    if ((attributes & DirectoryAttribute) == 0 || (attributes & ReparsePointAttribute) != 0)
+                    {
+                        throw new InvalidOperationException("the root of the volume mounted at " + path + " is not a directory of its own");
+                    }
+                    WriteAlone(root, "the root of the volume mounted at " + path, descriptor);
+                }
+                WriteAlone(folder, path, descriptor);
+            }
+        }
+
+        private static void WriteAlone(SafeFileHandle handle, string shown, byte[] descriptor)
+        {
+            if (!SetKernelObjectSecurity(handle, DaclInformation | ProtectedDaclInformation, descriptor))
+            {
+                throw new InvalidOperationException("the permissions of " + shown + " could not be written (Windows error " + Marshal.GetLastWin32Error() + ")");
             }
         }
 
@@ -822,6 +970,14 @@ function Remove-UserPath {
 # carries the drive root's is refused. Anything else, including an entry
 # whose owner cannot be read, is refused with nothing changed, on this run
 # and on every run after.
+#
+# C:\nix may be the folder a volume on another disk is mounted in, which keeps
+# the store's paths, and so what is built in it, as they are on any machine.
+# The folder and the root of the volume are each held to the rules C:\nix is
+# held to and given its DACL, and what the volume holds is walked as C:\nix's
+# contents are, but for the folder Windows keeps in every volume's root. A
+# junction there, which leads to a directory's path where a mount point leads
+# to a volume's root, is refused as any other link is.
 
 function Get-StoreIdentity {
     $wellKnown = [System.Security.Principal.WellKnownSidType]
@@ -871,30 +1027,87 @@ function Get-WriteRight {
 }
 
 # The owner and DACL of the entry at a path itself, with its attributes in
-# Attributes, a link read as itself and not followed.
+# Attributes, a link read as itself and not followed, and in Volume the root of
+# the volume mounted there, where it is a volume's mount point.
 function Read-EntrySecurity([string]$Path) {
     Import-EntryNative
     $attributes = [uint32]0
-    $bytes = [NovaNix.Entry]::Read($Path, [ref]$attributes)
+    $volume = $null
+    $bytes = [NovaNix.Entry]::Read($Path, [ref]$attributes, [ref]$volume)
     return [pscustomobject]@{
         Attributes = $attributes
         Descriptor = [System.Security.AccessControl.RawSecurityDescriptor]::new($bytes, 0)
+        Volume = $volume
     }
+}
+
+# What C:\nix is made of, each with the name a message gives it: the folder,
+# and where a volume is mounted in it, the root of that volume, which is what
+# the store is in. A store on another disk keeps its path that way, and both
+# are held to the same rules: whoever can change the folder can mount
+# something else there, and whoever can change the volume's root can change
+# what is in it.
+function Get-StoreRoot {
+    $volume = (Read-EntrySecurity $NovaNixStoreRoot).Volume
+    [pscustomobject]@{ Path = $NovaNixStoreRoot; Shown = $NovaNixStoreRoot }
+    if ($null -ne $volume) {
+        [pscustomobject]@{ Path = $volume; Shown = "the root of the volume mounted at $NovaNixStoreRoot" }
+    }
+}
+
+# What a refusal of the store asks for: a store that a volume mounted at
+# C:\nix holds is put right on that volume, or replaced by another, and any
+# other is moved aside for a new one.
+function Get-StoreAdvice([bool]$Mounted) {
+    if ($Mounted) {
+        return "correct that on the volume, or mount another volume at $NovaNixStoreRoot, then run this again"
+    }
+    return "move $NovaNixStoreRoot aside, then run this again"
 }
 
 # The owner of a directory can change its DACL whatever the DACL says, so a
 # C:\nix or store that another account owns, made before this script ran,
 # could be opened up again by them, and one that is a link leads elsewhere.
-# Both are refused rather than used.
-function Assert-StoreDirectory([string]$Path) {
+# Both are refused rather than used. C:\nix may be a volume's mount point,
+# which leads to the root of that volume and nowhere else, never a junction,
+# which carries the same reparse tag and leads to a directory's path.
+function Assert-StoreDirectory([string]$Path, [string]$Shown = $Path, [string]$Advice = 'move it away, then run this again') {
     $entry = Read-EntrySecurity $Path
-    if (-not ($entry.Attributes -band $FileAttributeDirectory) -or ($entry.Attributes -band $FileAttributeReparsePoint)) {
-        throw "$Path is not a directory of its own; move it away, then run this again"
+    $mount = ($Path -eq $NovaNixStoreRoot) -and ($null -ne $entry.Volume)
+    if (-not ($entry.Attributes -band $FileAttributeDirectory) -or (($entry.Attributes -band $FileAttributeReparsePoint) -and -not $mount)) {
+        throw "$Shown is not a directory of its own; $Advice"
     }
     $owner = if ($null -ne $entry.Descriptor.Owner) { $entry.Descriptor.Owner.Value } else { 'no one' }
     if ((Get-TrustedSid) -notcontains $owner) {
-        throw "$Path belongs to $owner, not to you, SYSTEM or Administrators, so it could be changed by them; move it away, then run this again"
+        throw "$Shown belongs to $owner, not to you, SYSTEM or Administrators, so it could be changed by them; $Advice"
     }
+}
+
+# Assert-StoreDirectory of each part of C:\nix.
+function Assert-StoreRoot {
+    $roots = @(Get-StoreRoot)
+    foreach ($root in $roots) {
+        if ($root.Path -eq $NovaNixStoreRoot) {
+            Assert-StoreDirectory $root.Path
+        } else {
+            Assert-StoreDirectory -Path $root.Path -Shown $root.Shown -Advice (Get-StoreAdvice -Mounted $true)
+        }
+    }
+}
+
+# Whether the entry at a path in the root of a volume is System Volume
+# Information, the folder Windows keeps in the root of every volume for its
+# own services and closes to every account but SYSTEM: a directory of that
+# name, and no link. It is no part of the store, and is left unopened: its
+# attributes are read from the root's listing, as nova-nix reads them, since
+# opening it is refused.
+function Test-VolumeSystemEntry([string]$Path) {
+    if ([System.IO.Path]::GetFileName($Path) -ne 'System Volume Information') {
+        return $false
+    }
+    Import-EntryNative
+    $attributes = [NovaNix.Entry]::ListedAttributes($Path)
+    return [bool]($attributes -band $FileAttributeDirectory) -and -not ($attributes -band $FileAttributeReparsePoint)
 }
 
 # Dies unless the entry at Path is owned by this user, SYSTEM or
@@ -908,8 +1121,8 @@ function Assert-StoreDirectory([string]$Path) {
 # store directory alone, an entry for the build accounts' group, Builders,
 # where the machine has one, that applies to the directory itself and passes
 # to nothing in it, and grants creating entries there and nothing more.
-function Assert-StoreEntry([string]$Path, [psobject]$Entry, [string[]]$Trusted, [int]$Writes, [string]$Builders) {
-    $untrusted = "so the store in $NovaNixStoreRoot cannot be trusted; move $NovaNixStoreRoot aside, then run this again"
+function Assert-StoreEntry([string]$Path, [psobject]$Entry, [string[]]$Trusted, [int]$Writes, [string]$Builders, [bool]$Mounted) {
+    $untrusted = "so the store in $NovaNixStoreRoot cannot be trusted; $(Get-StoreAdvice -Mounted $Mounted)"
     $owner = if ($null -ne $Entry.Descriptor.Owner) { $Entry.Descriptor.Owner.Value } else { 'no one' }
     if ($Trusted -notcontains $owner) {
         throw "$Path belongs to $owner, $untrusted"
@@ -936,17 +1149,27 @@ function Assert-StoreEntry([string]$Path, [psobject]$Entry, [string[]]$Trusted, 
 }
 
 # C:\nix and everything below it, links read as themselves and not followed.
+# The listing of C:\nix goes through a volume mounted there to its root, in
+# which System Volume Information, Windows' own, is passed over.
 function Assert-StoreTree {
     $trusted = Get-TrustedSid
     $writes = Get-WriteRight
     $builders = Get-BuildersSid
-    Assert-StoreEntry -Path $NovaNixStoreRoot -Entry (Read-EntrySecurity $NovaNixStoreRoot) -Trusted $trusted -Writes $writes -Builders $builders
+    $roots = @(Get-StoreRoot)
+    $mounted = $roots.Count -gt 1
+    foreach ($root in $roots) {
+        Assert-StoreEntry -Path $root.Shown -Entry (Read-EntrySecurity $root.Path) -Trusted $trusted -Writes $writes -Builders $builders -Mounted $mounted
+    }
     $pending = [System.Collections.Generic.Stack[string]]::new()
     $pending.Push($NovaNixStoreRoot)
     while ($pending.Count -gt 0) {
-        foreach ($path in [System.IO.Directory]::GetFileSystemEntries($pending.Pop())) {
+        $directory = $pending.Pop()
+        foreach ($path in [System.IO.Directory]::GetFileSystemEntries($directory)) {
+            if ($mounted -and $directory -eq $NovaNixStoreRoot -and (Test-VolumeSystemEntry $path)) {
+                continue
+            }
             $entry = Read-EntrySecurity $path
-            Assert-StoreEntry -Path $path -Entry $entry -Trusted $trusted -Writes $writes -Builders $builders
+            Assert-StoreEntry -Path $path -Entry $entry -Trusted $trusted -Writes $writes -Builders $builders -Mounted $mounted
             if (($entry.Attributes -band $FileAttributeDirectory) -and -not ($entry.Attributes -band $FileAttributeReparsePoint)) {
                 $pending.Push($path)
             }
@@ -957,7 +1180,7 @@ function Assert-StoreTree {
 # Establishes that C:\nix and the store are this user's, changing nothing.
 function Assert-StoreOwned {
     Import-EntryNative
-    Assert-StoreDirectory $NovaNixStoreRoot
+    Assert-StoreRoot
     if ([NovaNix.Entry]::Exists($NovaNixStore)) {
         Assert-StoreDirectory $NovaNixStore
     }
@@ -994,19 +1217,42 @@ function Initialize-StoreRoot {
 }
 
 # Writes the protected DACL to C:\nix, which its children then inherit,
-# through a handle that refuses a C:\nix that is not a directory of its own.
-function Protect-StoreRoot {
+# through a handle that refuses a C:\nix that is not a directory of its own,
+# or where a volume is mounted at C:\nix, to the volume's root and to the
+# folder itself.
+function Protect-StoreRoot([psobject[]]$Roots) {
     Import-EntryNative
-    $descriptor = [System.Security.AccessControl.RawSecurityDescriptor]::new((Get-StoreSecurity).GetSecurityDescriptorBinaryForm(), 0)
+    $binary = (Get-StoreSecurity).GetSecurityDescriptorBinaryForm()
+    if ($Roots.Count -gt 1) {
+        [NovaNix.Entry]::ProtectMountedVolume($NovaNixStoreRoot, $Roots[1].Path, $binary)
+        return
+    }
+    $descriptor = [System.Security.AccessControl.RawSecurityDescriptor]::new($binary, 0)
     $dacl = [byte[]]::new($descriptor.DiscretionaryAcl.BinaryLength)
     $descriptor.DiscretionaryAcl.GetBinaryForm($dacl, 0)
     [NovaNix.Entry]::ProtectDirectory($NovaNixStoreRoot, $dacl)
 }
 
-# Windows adds Synchronize to every allow entry, so it is added to the
-# expected rights before they are compared.
-function Test-StoreAcl {
-    $acl = Get-Acl -LiteralPath $NovaNixStoreRoot
+# Whether each part of C:\nix has the protected DACL.
+function Test-StoreAcl([psobject[]]$Roots) {
+    foreach ($root in $Roots) {
+        if (-not (Test-EntryAcl $root.Path)) {
+            return $false
+        }
+    }
+    return $true
+}
+
+# Whether the entry at a path has the protected DACL, read as the entry
+# itself, so that the folder a volume is mounted in is read and not the
+# volume's root. Windows adds Synchronize to every allow entry, so it is added
+# to the expected rights before they are compared.
+function Test-EntryAcl([string]$Path) {
+    $raw = (Read-EntrySecurity $Path).Descriptor
+    $bytes = [byte[]]::new($raw.BinaryLength)
+    $raw.GetBinaryForm($bytes, 0)
+    $acl = [System.Security.AccessControl.DirectorySecurity]::new()
+    $acl.SetSecurityDescriptorBinaryForm($bytes)
     if (-not $acl.AreAccessRulesProtected) {
         return $false
     }
@@ -1050,14 +1296,19 @@ function Install-Store {
         Initialize-StoreRoot
         Assert-StoreOwned
     }
-    if (Test-StoreAcl) {
-        Assert-StoreDirectory $NovaNixStoreRoot
+    $roots = @(Get-StoreRoot)
+    if (Test-StoreAcl $roots) {
+        Assert-StoreRoot
         return
     }
     Assert-StoreOwned
-    Write-Step "Making $NovaNixStoreRoot writable only by you, SYSTEM and Administrators"
-    Protect-StoreRoot
-    if (-not (Test-StoreAcl)) {
+    if ($roots.Count -gt 1) {
+        Write-Step "Making $NovaNixStoreRoot and the root of the volume mounted there writable only by you, SYSTEM and Administrators"
+    } else {
+        Write-Step "Making $NovaNixStoreRoot writable only by you, SYSTEM and Administrators"
+    }
+    Protect-StoreRoot $roots
+    if (-not (Test-StoreAcl $roots)) {
         throw "the permissions set on $NovaNixStoreRoot did not take effect"
     }
     Assert-StoreTree
@@ -1681,7 +1932,9 @@ function Uninstall-NovaNix([switch]$RemoveStore) {
         Write-Step "Removed $NovaNixStore"
     }
     if ([NovaNix.Entry]::Exists($NovaNixStoreRoot)) {
-        if ([System.IO.Directory]::GetFileSystemEntries($NovaNixStoreRoot).Count -eq 0) {
+        if ($null -ne [NovaNix.Entry]::MountedVolume($NovaNixStoreRoot)) {
+            Write-Step "Left $NovaNixStoreRoot in place: a volume is mounted there, which stays mounted"
+        } elseif ([System.IO.Directory]::GetFileSystemEntries($NovaNixStoreRoot).Count -eq 0) {
             Remove-Tree -Path $NovaNixStoreRoot
             Write-Step "Removed $NovaNixStoreRoot"
         } else {

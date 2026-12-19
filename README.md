@@ -78,6 +78,71 @@ other users nothing, and the installer accepts it.
 Where upstream Nix already manages `/nix/store`, the installer leaves it alone,
 and nova-nix needs a store of its own through `--store`.
 
+### The store on another disk
+
+On Windows the store can live on another disk and keep its path, so what you
+build and download stays the same as what the binary cache holds: mount an
+NTFS volume of that disk at `C:\nix`. The installer accepts `C:\nix` when it
+is the folder a volume is mounted in, holds the folder and the volume's root
+to the checks above, and gives both the store's permissions. It refuses a
+junction at `C:\nix`, which leads to a directory rather than a volume's root.
+
+In PowerShell started as an administrator, signed in as the account the store
+is for:
+
+1. Make `C:\nix`, empty, with the store's permissions:
+
+   ```powershell
+   & ([scriptblock]::Create((irm https://raw.githubusercontent.com/Novavero-AI/install-nova-nix/v1/install.ps1))) -StoreOnly
+   ```
+
+2. Make the volume, here on all the free space of disk 1 (`Get-Disk` lists
+   the disks), with a drive letter for the next step, and mount it at
+   `C:\nix`:
+
+   ```powershell
+   $partition = New-Partition -DiskNumber 1 -UseMaximumSize -AssignDriveLetter
+   $partition | Format-Volume -FileSystem NTFS -NewFileSystemLabel nix
+   $partition | Add-PartitionAccessPath -AccessPath C:\nix\
+   $root = "$($partition.DriveLetter):\"
+   ```
+
+3. A new volume's root belongs to the account that formatted it, NETWORK
+   SERVICE for `Format-Volume`, and grants other accounts the right to change
+   what is in it: CREATOR OWNER's entry gives whoever creates a file or folder
+   in it full control of what they create, and Users may create folders in it
+   and files in those folders. A root formatted another way can also let
+   Authenticated Users, every signed-in user, modify it. The installer refuses
+   each of these, so give the root to Administrators and take those grants
+   away; the installer then gives the root the store's permissions, which let
+   Users read and run what it holds again. `icacls` given `C:\nix` works on
+   the folder itself, so name the root by its drive letter:
+
+   ```powershell
+   icacls $root /setowner *S-1-5-32-544
+   icacls $root /remove:g *S-1-3-0 *S-1-5-32-545 *S-1-5-11
+   ```
+
+   A volume formatted elsewhere may carry other grants; the installer names
+   each one it refuses.
+
+4. Take the drive letter away, so the store has one path:
+
+   ```powershell
+   $partition | Remove-PartitionAccessPath -AccessPath $root
+   ```
+
+5. Install as above. A refusal names what another account can still own or
+   change.
+
+A volume is mounted only in an empty folder, so move a store already in
+`C:\nix` aside first. The volume's permissions protect the store only while
+the disk is attached to this machine: anyone who attaches it to another
+machine can change what it holds. To carry builds between machines on a
+removable disk, use it as a binary cache rather than as the store.
+`-Uninstall -RemoveStore` removes the store from the volume and leaves the
+volume mounted at `C:\nix`.
+
 ### For every user
 
 On Linux and macOS, the daemon flag installs nova-nix for every user of the
